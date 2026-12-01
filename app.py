@@ -18,7 +18,9 @@ import yfinance as yf
 st.set_page_config(page_title='SectorGauge', page_icon='📊', layout='wide')
 ss = st.session_state
 
-DATA = Path(__file__).parent
+DATA = Path(__file__).parent / 'app_data'
+if not (DATA / 'stocks_master.parquet').exists():   # data files uploaded to the repo's main folder
+    DATA = Path(__file__).parent
 SECTOR_ETFS = {'Communication Services': 'XLC', 'Consumer Discretionary': 'XLY', 'Consumer Staples': 'XLP',
                'Energy': 'XLE', 'Financials': 'XLF', 'Health Care': 'XLV', 'Industrials': 'XLI',
                'Information Technology': 'XLK', 'Materials': 'XLB', 'Real Estate': 'XLRE', 'Utilities': 'XLU'}
@@ -239,7 +241,7 @@ def _table_select(key, tickers):
         open_stock(tickers[rows[0]])
 
 
-def stock_table(df, key, height=None):
+def stock_table(df, key):
     """Clickable stock table: clicking a row opens the stock page."""
     view = pd.DataFrame({
         'Ticker': df.index, 'Name': df['name'].values,
@@ -248,7 +250,7 @@ def stock_table(df, key, height=None):
         'Safety': df['safety_label'].values, 'Composite': df['composite_score'].values,
     })
     st.dataframe(view, key=key, hide_index=True, on_select=partial(_table_select, key, list(df.index)),
-                 selection_mode='single-row', use_container_width=True, height=height,
+                 selection_mode='single-row', width='stretch',
                  column_config={'Share of index %': st.column_config.NumberColumn(format='%.2f'),
                                 'RSI': st.column_config.NumberColumn(format='%.0f'),
                                 'Composite': st.column_config.ProgressColumn(min_value=0, max_value=100,
@@ -263,7 +265,7 @@ def list_editor(df, key):
         'Composite': df['composite_score'].values, 'Safety': df['safety_label'].values,
         'P/E tier': df['tier'].values, 'RSI': df['rsi_daily'].round(0).values, 'Tags': df['tags'].values,
     })
-    edited = st.data_editor(view, key=key, hide_index=True, use_container_width=True,
+    edited = st.data_editor(view, key=key, hide_index=True, width='stretch',
                             disabled=[c for c in view.columns if c != 'Add to list'],
                             column_config={'Add to list': st.column_config.SelectboxColumn(
                                 options=[''] + LISTS, width='small')})
@@ -296,7 +298,7 @@ def page_dashboard():
                              {'range': [40, 60], 'color': '#f3f4f6'}, {'range': [60, 80], 'color': '#fef3c7'},
                              {'range': [80, 100], 'color': '#fee2e2'}]}))
         fig.update_layout(height=230, margin=dict(l=20, r=20, t=60, b=10))
-        c1.plotly_chart(fig, use_container_width=True)
+        c1.plotly_chart(fig, width='stretch')
     c2.metric('SPY', f'{spy.iloc[-1]:,.2f}', f'{(spy.iloc[-1] / spy.iloc[-2] - 1) * 100:+.2f}% today')
     c2.metric('Distance from all-time high', f'{from_ath:.1f}%')
     c3.metric('All-time high', f'{spy.max():,.2f}', f'{spy.idxmax():%b %d, %Y}', delta_color='off')
@@ -325,7 +327,7 @@ def page_dashboard():
         rows.append({'Indicator': 'Geopolitical Risk Index', 'Today': g.iloc[-1], '1-year average': g1.mean(),
                      'Vs average': 'Above' if g.iloc[-1] > g1.mean() else 'Below',
                      'Note': f'5-year range {g5.min():.0f}-{g5.max():.0f} (100 = 1985-2019 average)'})
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True,
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch',
                  column_config={'Today': st.column_config.NumberColumn(format='%.2f'),
                                 '1-year average': st.column_config.NumberColumn(format='%.2f')})
     st.caption(f"Source: FRED{' (live)' if is_live else ' (saved snapshot)'}; Caldara and Iacoviello GPR index.")
@@ -407,6 +409,7 @@ def page_screener():
              coverage_above_5=c[2].toggle('Interest coverage above 5x'))
     res = screen(stocks, **f).sort_values('composite_score', ascending=False)
     st.metric('Stocks matching', f'{len(res)} of {len(stocks)}')
+    st.caption(f'{len(stocks)} tickers = 500 companies; Alphabet, Fox and News Corp each have two share classes.')
     sig = abs(hash((tuple(res.index), tuple(sorted(f.items(), key=str)).__repr__()))) % 10**8
     for grp, note in [('Beaten down', 'RSI below 40 and at least 15% under the 52-week high'),
                       ('In between', 'neither beaten down nor overextended'),
@@ -465,8 +468,8 @@ def page_scenarios():
                      x='Average vs SPY (pts)', y='Sector', orientation='h', height=380,
                      color='Average vs SPY (pts)', color_continuous_scale='RdYlGn', color_continuous_midpoint=0)
         fig.update_layout(coloraxis_showscale=False, margin=dict(l=10, r=10, t=10, b=10))
-        st.plotly_chart(fig, use_container_width=True)
-        st.dataframe(table, use_container_width=True)
+        st.plotly_chart(fig, width='stretch')
+        st.dataframe(table, width='stretch')
 
     active = {k: v for k, v in outlook.items() if v not in ('any', 'same')}
     if active and macro_betas is not None:
@@ -478,17 +481,17 @@ def page_scenarios():
         names = stocks['name'].reindex(s.index)
         c = st.columns(2)
         c[0].markdown('**Historically helped**')
-        c[0].dataframe(pd.DataFrame({'Name': names.head(10), 'Sensitivity': s.head(10).round(2)}), use_container_width=True)
+        c[0].dataframe(pd.DataFrame({'Name': names.head(10), 'Sensitivity': s.head(10).round(2)}), width='stretch')
         c[1].markdown('**Historically hurt**')
-        c[1].dataframe(pd.DataFrame({'Name': names.tail(10), 'Sensitivity': s.tail(10).round(2)}), use_container_width=True)
+        c[1].dataframe(pd.DataFrame({'Name': names.tail(10), 'Sensitivity': s.tail(10).round(2)}), width='stretch')
 
     st.subheader('How sectors move together (last 5 years, monthly)')
     fig = px.imshow(corr, text_auto='.2f', color_continuous_scale='RdBu_r', zmin=-1, zmax=1, aspect='auto', height=520)
     fig.update_layout(margin=dict(l=10, r=10, t=10, b=10))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width='stretch')
     st.caption('Lower numbers mean two sectors move more independently, which helps diversification.')
     st.subheader('Crash performance: worst peak-to-trough fall (%)')
-    st.dataframe(sector_crash, use_container_width=True)
+    st.dataframe(sector_crash, width='stretch')
 
 
 def diversification(holdings, w):
@@ -541,7 +544,7 @@ def page_basket():
                 d = stocks.loc[members]
                 st.dataframe(pd.DataFrame({'Name': d['name'], 'Composite': d['composite_score'],
                                            'Reasons': np.where(name == 'Short watch', d['cons'], d['pros'])}),
-                             use_container_width=True)
+                             width='stretch')
 
     hold = [t for t, v in ss.choice.items() if v == 'Interested' and t in stocks.index]
     st.subheader(f'Interested — {len(hold)} stocks')
@@ -555,7 +558,7 @@ def page_basket():
         'Fine-tune': [ss.fine.get(t, 1.0) for t in hold],
         'Composite': d['composite_score'].values, 'Safety': d['safety_score'].values,
         'Reasons (pros)': d['pros'].values, 'Remove': [False] * len(hold)}),
-        key=f'basket_{abs(hash(tuple(hold))) % 10**8}', hide_index=True, use_container_width=True,
+        key=f'basket_{abs(hash(tuple(hold))) % 10**8}', hide_index=True, width='stretch',
         disabled=['Ticker', 'Name', 'Sector', 'Composite', 'Safety', 'Reasons (pros)'],
         column_config={'Fine-tune': st.column_config.NumberColumn(min_value=0.25, max_value=3.0, step=0.25,
                                                                   help='Multiplies the weight'),
@@ -583,7 +586,7 @@ def page_basket():
     if drags:
         st.markdown('**What drags the diversification score down:**\n' + '\n'.join(f'- {x}' for x in drags))
     st.dataframe(pd.DataFrame({'Part': list(parts), 'Score': [round(v) for v in parts.values()]}),
-                 hide_index=True, use_container_width=False)
+                 hide_index=True, width='content')
 
     st.subheader('Backtest against SPY')
     years = st.radio('Period', [3, 5, 10], index=1, horizontal=True, format_func=lambda y: f'{y} years')
@@ -597,7 +600,7 @@ def page_basket():
     rf = 0.0 if pd.isna(rf) else rf
     s_p, curve_p = backtest_stats(port.fillna(0), rf)
     s_s, curve_s = backtest_stats(spy_r, rf)
-    st.dataframe(pd.DataFrame({'Basket': s_p, 'SPY': s_s}).round(2), use_container_width=False)
+    st.dataframe(pd.DataFrame({'Basket': s_p, 'SPY': s_s}).round(2), width='content')
     st.line_chart(pd.DataFrame({'Basket': curve_p, 'SPY': curve_s}), height=300)
     st.caption('Weights are held constant (rebalanced daily). Survivorship bias: the backtest uses stocks that are '
                'in the S&P 500 today, so past results look better than they would have in real time. '
@@ -688,7 +691,7 @@ def page_stock():
             fig = px.bar(mb.reset_index(), x=mb.name or 0, y='index', orientation='h', height=300,
                          labels={'index': '', mb.name or 0: 'Extra monthly return (%) per typical move'})
             fig.update_layout(margin=dict(l=10, r=10, t=10, b=10))
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width='stretch')
             st.caption('Monthly returns since 2007 regressed on each factor, with the market\'s return removed.')
         else:
             st.info('Not enough monthly history for this stock.')
