@@ -18,7 +18,7 @@ import yfinance as yf
 st.set_page_config(page_title='SectorGauge', page_icon='📊', layout='wide')
 ss = st.session_state
 
-DATA = Path(__file__).parent / 'app_data'
+DATA = Path(__file__).parent
 SECTOR_ETFS = {'Communication Services': 'XLC', 'Consumer Discretionary': 'XLY', 'Consumer Staples': 'XLP',
                'Energy': 'XLE', 'Financials': 'XLF', 'Health Care': 'XLV', 'Industrials': 'XLI',
                'Information Technology': 'XLK', 'Materials': 'XLB', 'Real Estate': 'XLRE', 'Utilities': 'XLU'}
