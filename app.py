@@ -300,10 +300,10 @@ with st.sidebar.expander('Composite score weights', expanded=False):
     st.caption('The composite blends four scores (each 0-100). Slide to match your style; the weights are scaled '
                'to add up to 100%.')
     weights = {}
-    weights['valuation_score'] = st.slider('Valuation', 0, 100, 30, 5)
+    weights['valuation_score'] = st.slider('Valuation', 0, 100, 35, 5)
     st.caption('How cheap the stock is: P/E, price/free cash flow and EV/EBITDA, half against its own 5-year '
                'history and half against its sector peers today. Cheaper = higher.')
-    weights['technical_score'] = st.slider('Technicals', 0, 100, 25, 5)
+    weights['technical_score'] = st.slider('Technicals', 0, 100, 20, 5)
     st.caption('Price momentum: 12-month return vs SPY skipping the last month, its sector\'s momentum, whether it '
                'is above its 200-day average, and a penalty if RSI is above 70 (overextended).')
     weights['balance_sheet_score'] = st.slider('Balance sheet', 0, 100, 20, 5)
@@ -516,7 +516,7 @@ each other (and against their own history), so 50 is roughly middle of the pack.
 | **Balance sheet** | Little debt, easily covered by profits | Net debt / EBITDA, interest coverage, debt to equity (10-K) |
 | **Quality and moat** | A durable business that earns high returns and is hard to compete with | Returns on capital, margins through 2021-23 inflation, years of growth and profit, cash backing, scale, hard-to-replicate assets (10-K) |
 | **Safety** (shown separately) | Lower risk: moves less than the market and fell less in past crashes | Beta, volatility, drops in 2008 / 2020 / 2022, balance sheet |
-| **Composite** | Best blend of the four above, using your slider weights | Valuation 30%, technicals 25%, balance sheet 20%, quality 25% by default |
+| **Composite** | Best blend of the four above, using your slider weights | Valuation 35%, technicals 20%, balance sheet 20%, quality 25% by default |
 | **Sector score** | A sector that is reasonably priced, has momentum, broad participation and quality companies | Median P/E vs 10 years, ETF momentum, % of stocks above 200-day average, company quality, RSI |
 
 Scores can disagree, and that is useful: a stock can be high quality (strong business) but low valuation (expensive),
