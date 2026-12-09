@@ -5,6 +5,7 @@ Stock-level scores come from the saved data in app_data/ (built in Colab, Steps 
 Sector prices, sector RSI and the macro panel are refreshed live once a day.
 """
 from functools import partial
+import re
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 import yfinance as yf
 
 st.set_page_config(page_title='SectorGauge', page_icon='📊', layout='wide')
@@ -23,6 +25,7 @@ section[data-testid="stSidebar"] div[role="radiogroup"] label p {font-size: 1.2r
 section[data-testid="stSidebar"] div[role="radiogroup"] label {padding: 0.25rem 0;}
 section[data-testid="stSidebar"] h1 {font-size: 1.9rem;}
 button[data-baseweb="tab"] p {font-size: 1.05rem; font-weight: 600;}
+.main div[role="radiogroup"] label p, [data-testid="stMain"] div[role="radiogroup"] label p {font-size: 1.05rem; font-weight: 600;}
 [data-testid="stMetricLabel"] p {font-size: 0.98rem;}
 [data-testid="stCaptionContainer"] p {font-size: 0.92rem;}
 </style>''', unsafe_allow_html=True)
@@ -118,7 +121,8 @@ def daily_bar_chart(t, d):
 
 
 FRED_LIVE = {'Fed funds rate': ('DFF', 'fed_funds'), '10-year Treasury yield': ('DGS10', 'treasury_10y'),
-             'CPI': ('CPIAUCSL', 'cpi'), 'WTI crude oil': ('DCOILWTICO', 'wti_oil'), 'VIX': ('VIXCLS', 'vix')}
+             'CPI': ('CPIAUCSL', 'cpi'), 'WTI crude oil': ('DCOILWTICO', 'wti_oil'), 'VIX': ('VIXCLS', 'vix'),
+             'Policy uncertainty': ('USEPUINDXM', 'policy_uncertainty')}
 
 
 @st.cache_data(ttl=86400, show_spinner='Fetching macro data from FRED...')
@@ -178,6 +182,20 @@ def technicals(px_, px4h, bench):
     return t
 
 
+def scaled_line(series, name, height=200, where=None):
+    """Line chart whose vertical axis fits the data's own range (not forced to start at 0), so small moves
+    in slow-moving numbers such as interest rates are easy to see."""
+    s = series.dropna()
+    if not len(s):
+        return
+    lo, hi = float(s.min()), float(s.max())
+    pad = (hi - lo) * 0.08 or max(abs(hi) * 0.05, 0.1)
+    fig = px.line(x=s.index, y=s.values, height=height, labels={'x': '', 'y': name})
+    fig.update_yaxes(range=[lo - pad, hi + pad])
+    fig.update_layout(margin=dict(l=10, r=10, t=10, b=10), hovermode='x unified')
+    (where or st).plotly_chart(fig, width='stretch')
+
+
 def lin(x, worst, best):
     return float(np.clip(100 * (x - worst) / (best - worst), 0, 100))
 
@@ -220,6 +238,10 @@ pe_hist = load('pe_history_monthly')
 stock_close = load('stock_close')
 etf_snap = load('etf_close')
 states = load('scenario_states')
+_ff = load('macro_fred')['fed_funds'].dropna().resample('ME').last()
+_d = _ff.shift(-12) - _ff
+_fed = pd.Series(np.select([_d <= -0.5, _d >= 0.5], ['cutting', 'raising'], 'holding'), index=_ff.index).where(_d.notna())
+states = states.join(_fed.rename('fed'), how='left')
 fwd_rel = load('scenario_forward_rel_returns')
 macro_betas = load('macro_betas')
 corr = load('sector_correlation')
@@ -238,6 +260,13 @@ else:
     sector_tech = load('sector_technicals').set_index('etf')
     prices_live = False
 sector_tech.index = [ETF_SECTOR.get(i, i) for i in sector_tech.index]
+
+# Streamlit forgets a page's choices when you leave it; touching them here keeps filters and scenario settings
+# exactly as you left them when you come back.
+for _k in list(ss.keys()):
+    if isinstance(_k, str) and (_k.startswith(('flt_', 'sc_', 'alt_sc_')) or
+                                _k in ('alt_pick', 'macro_period', 'sector', 'stock_tab')):
+        ss[_k] = ss[_k]
 
 for key, default in [('choice', {}), ('conviction', {}), ('fine', {}), ('moat', {}), ('ticker', 'AAPL'),
                      ('page', 'Dashboard'), ('sector', 'Information Technology')]:
@@ -276,7 +305,12 @@ with st.sidebar.expander('Composite score weights', expanded=False):
     st.caption('How hard the business is to compete with: returns on capital vs its sector, pricing power through '
                '2021-23 inflation, a durable record of growth and profits, cash-backed earnings, scale in its '
                'sub-industry, and a bonus for hard-to-replicate assets (satellites, rail, pipelines, networks).')
-    st.caption(f'Total: {sum(weights.values())} (scaled to 100%)')
+    _tot = sum(weights.values()) or 1
+    st.markdown('**Actual weights in the composite:** ' + ', '.join(
+        f"{n} {v / _tot * 100:.0f}%" for n, v in zip(['Valuation', 'Technicals', 'Balance sheet', 'Quality'],
+                                                    weights.values())))
+    st.caption('The sliders only need to make sense relative to each other: all four at 100 is the same as all '
+               'four at 25 (each 25%).')
 
 # ----------------------------------------------------------------------------------------------
 # Daily repricing: fresh prices for all stocks once a day; scores that depend on price are recomputed.
@@ -462,6 +496,25 @@ def pros_cons(df):
 _pc_cols = [c for c in stocks.columns if c not in ('composite_score', 'pros', 'cons')]
 stocks['pros'], stocks['cons'] = pros_cons(stocks[_pc_cols])
 
+SCORE_GUIDE = '''
+**Every score runs from 0 to 100, and higher always means more attractive on that measure.** A high score does not
+mean a stock has gone up; it means it looks better on the evidence that score uses. Each score ranks stocks against
+each other (and against their own history), so 50 is roughly middle of the pack.
+
+| Score | High score means | Built from (source) |
+|---|---|---|
+| **Valuation** | Cheap: priced low vs its own 5-year history and vs its sector peers today | P/E, price/free cash flow, EV/EBITDA (SEC 10-K filings + daily prices) |
+| **Technicals** | Strong trend: beating SPY over 12 months, sector also strong, above its 200-day average, not overbought | Daily prices (Yahoo Finance) |
+| **Balance sheet** | Little debt, easily covered by profits | Net debt / EBITDA, interest coverage, debt to equity (10-K) |
+| **Quality and moat** | A durable business that earns high returns and is hard to compete with | Returns on capital, margins through 2021-23 inflation, years of growth and profit, cash backing, scale, hard-to-replicate assets (10-K) |
+| **Safety** (shown separately) | Lower risk: moves less than the market and fell less in past crashes | Beta, volatility, drops in 2008 / 2020 / 2022, balance sheet |
+| **Composite** | Best blend of the four above, using your slider weights | Valuation 30%, technicals 25%, balance sheet 20%, quality 25% by default |
+| **Sector score** | A sector that is reasonably priced, has momentum, broad participation and quality companies | Median P/E vs 10 years, ETF momentum, % of stocks above 200-day average, company quality, RSI |
+
+Scores can disagree, and that is useful: a stock can be high quality (strong business) but low valuation (expensive),
+or cheap but weak on technicals (still falling). The pros and cons on each stock page explain why.
+'''
+
 SECTOR_PARTS = {'Valuation': 25, 'Momentum': 25, 'Breadth': 20, 'Quality': 20, 'Not overextended': 10}
 
 
@@ -504,11 +557,24 @@ st.sidebar.caption(f"Prices: {'live, refreshed daily' if stocks_live else 'saved
                    'Company fundamentals: latest annual 10-K filings.')
 
 
-def open_stock(ticker):
+def open_stock(ticker, anchor=None):
+    """Open a stock's page on its Technicals section; remember where we came from (page and spot on the page)
+    so the Back button can return there."""
     if ss.get('page') != 'Stock page':
         ss.prev_page = ss.get('page')
+        ss.return_anchor = anchor
     ss.ticker = ticker
     ss.page = 'Stock page'
+    ss.stock_tab = 'Technicals'
+    ss.ed_n = ss.get('ed_n', 0) + 1   # gives every clickable table a fresh state, so the same row can be clicked again
+
+
+def _editor_open(key, tickers):
+    """Open the stock whose 'Open' box was ticked in an editable table."""
+    for i, change in ss[key].get('edited_rows', {}).items():
+        if change.get('Open') and int(i) < len(tickers) and tickers[int(i)] is not None:
+            open_stock(tickers[int(i)])
+            return
 
 
 def link_buttons(tickers, key, per_row=8):
@@ -525,26 +591,53 @@ def _table_select(key, tickers):
         open_stock(tickers[rows[0]])
 
 
-def stock_table(df, key):
-    """Clickable stock table: clicking a row opens the stock page."""
-    view = pd.DataFrame({
-        'Ticker': df.index, 'Name': df['name'].values,
-        'Share of index %': df.get('index_weight_pct', pd.Series(np.nan, index=df.index)).values,
-        'P/E tier': df['tier'].values, 'RSI': df['rsi_daily'].values,
-        'Safety': df['safety_label'].values, 'Composite': df['composite_score'].values,
-        'Themes': df['themes'].values,
-    })
-    st.dataframe(view, key=key, hide_index=True, on_select=partial(_table_select, key, list(df.index)),
-                 selection_mode='single-row', width='stretch',
-                 column_config={'Share of index %': st.column_config.NumberColumn(format='%.2f'),
-                                'RSI': st.column_config.NumberColumn(format='%.0f'),
-                                'Composite': st.column_config.ProgressColumn(min_value=0, max_value=100,
-                                                                             format='%.0f')})
+def anchor_id(text):
+    return 'sg-' + re.sub(r'[^a-z0-9]+', '-', str(text).lower()).strip('-')
+
+
+def page_anchor(text):
+    """An invisible marker the Back button can scroll to."""
+    st.markdown(f"<div id='{anchor_id(text)}'></div>", unsafe_allow_html=True)
+
+
+def scroll_back():
+    """After Back, scroll to the spot the user clicked from (set by open_stock)."""
+    target = ss.pop('scroll_to', None)
+    if target:
+        components.html(f"""<script>
+            setTimeout(function() {{
+                var el = window.parent.document.getElementById('{target}');
+                if (el) {{ el.scrollIntoView({{behavior: 'instant', block: 'start'}}); }}
+            }}, 400);
+        </script>""", height=0)
+
+
+STOCK_ROW_COLS = [1.0, 3.2, 1.1, 1.4, 0.7, 1.0, 1.1, 2.4]
+
+
+def stock_table(df, key, anchor=None):
+    """Stock list where each ticker is a clickable link that opens the stock's Technicals."""
+    head = st.columns(STOCK_ROW_COLS)
+    for col, h in zip(head, ['Ticker', 'Name', 'Index %', 'P/E tier', 'RSI', 'Safety', 'Composite', 'Themes']):
+        col.caption(f'**{h}**')
+    for t, r in df.iterrows():
+        c = st.columns(STOCK_ROW_COLS, vertical_alignment='center')
+        c[0].button(t, key=f"{key}_{t}_{ss.get('ed_n', 0)}", type='tertiary', on_click=open_stock,
+                    args=(t, anchor_id(anchor) if anchor else None), help=f'Open {t} technicals')
+        c[1].write(r['name'])
+        c[2].write(fmt(r.get('index_weight_pct'), '{:.2f}'))
+        c[3].write(r['tier'])
+        c[4].write(fmt(r['rsi_daily'], '{:.0f}'))
+        c[5].write(r['safety_label'] or '—')
+        c[6].write(fmt(r['composite_score'], '{:.0f}'))
+        c[7].caption(r.get('themes') or '')
 
 
 def list_editor(df, key):
     """Table with an 'Add to list' dropdown per stock (Interested / Not interested / Short watch)."""
+    key = f"{key}_{ss.get('ed_n', 0)}"
     view = pd.DataFrame({
+        'Open': [False] * len(df),
         'Add to list': [ss.choice.get(t, '') for t in df.index],
         'Ticker': df.index, 'Name': df['name'].values, 'Sector': df['sector'].values,
         'Composite': df['composite_score'].values, 'Safety': df['safety_label'].values,
@@ -554,9 +647,12 @@ def list_editor(df, key):
         'P/E tier': df['tier'].values, 'RSI': df['rsi_daily'].round(0).values, 'Tags': df['tags'].values,
     })
     edited = st.data_editor(view, key=key, hide_index=True, width='stretch',
-                            disabled=[c for c in view.columns if c != 'Add to list'],
-                            column_config={'Add to list': st.column_config.SelectboxColumn(
-                                options=[''] + LISTS, width='small')})
+                            disabled=[c for c in view.columns if c not in ('Add to list', 'Open')],
+                            on_change=partial(_editor_open, key, list(df.index)),
+                            column_config={'Open': st.column_config.CheckboxColumn(
+                                               width='small', help='Tick to open this stock\'s page'),
+                                           'Add to list': st.column_config.SelectboxColumn(
+                                               options=[''] + LISTS, width='small')})
     for t, v in zip(edited['Ticker'], edited['Add to list']):
         if v in LISTS:
             ss.choice[t] = v
@@ -614,6 +710,19 @@ MACRO_INFO = {
         reading=lambda n, a, s1, s5: (f"The VIX is {n:.1f}, which is "
                                       f"{'calm' if n < 20 else 'nervous' if n <= 30 else 'fearful'}; "
                                       f"its 1-year average is {s1.mean():.1f} and its 5-year high was {s5.max():.1f}.")),
+    'Policy uncertainty': dict(
+        fmt='{:.0f}',
+        what='The Economic Policy Uncertainty Index (Baker, Bloom and Davis), from FRED. It measures how often major '
+             'newspapers write about uncertainty over taxes, regulation, trade and tariffs, government spending and '
+             'the Fed. 100 equals the 1985-2009 average. There is no reliable free measure of whether policy is '
+             'becoming more or less business-friendly, so this tracks the closest measurable thing: how unsettled '
+             'the rules are.',
+        why='When the rules are unclear, companies delay hiring and investment, and stocks tend to swing more. Highly '
+            'regulated or trade-exposed industries (health care, banks, energy, manufacturers that import parts) feel '
+            'it most; steady, domestic businesses (utilities, consumer staples) usually less.',
+        reading=lambda n, a, s1, s5: (f"The index is {n:.0f}: {'well above' if n > 150 else 'above' if n > 110 else 'near' if n >= 90 else 'below'} "
+                                      f"its long-run norm of 100, and {'above' if n > s1.mean() else 'below'} its 1-year average "
+                                      f"of {s1.mean():.0f}. A year ago it was {a:.0f}.")),
     'Geopolitical Risk Index': dict(
         fmt='{:.0f}',
         what='Counts how often major newspapers write about wars, terrorism and military tension (Caldara and '
@@ -658,8 +767,8 @@ def page_dashboard():
     series = {'Fed funds rate': m['Fed funds rate'], '10-year Treasury yield': m['10-year Treasury yield'],
               'CPI inflation (12-month)': (cpi.pct_change(12, fill_method=None) * 100).dropna(),
               'WTI crude oil': m['WTI crude oil'], 'VIX': m['VIX']}
-    if gpr is not None:
-        series['Geopolitical Risk Index'] = gpr.dropna()
+    if m.get('Policy uncertainty') is not None:
+        series['Policy uncertainty'] = m['Policy uncertainty']
     cols = st.columns(2)
     for i, (label, s) in enumerate((k, v) for k, v in series.items() if v is not None and len(v)):
         info = MACRO_INFO[label]
@@ -674,13 +783,17 @@ def page_dashboard():
             c[1].metric('A year ago', f.format(ago))
             c[2].metric('1-year average', f.format(s1.mean()))
             c[3].metric('5-year average', f.format(s5.mean()))
-            st.line_chart((s1 if yrs == 1 else s5).rename(label), height=170)
+            scaled_line(s1 if yrs == 1 else s5, label, height=190)
             st.markdown(f"**Now:** {info['reading'](now, ago, s1, s5)}")
             st.caption(f"5-year range: {f.format(s5.min())} to {f.format(s5.max())}. Data as of {end:%b %d, %Y}.")
-            st.markdown(f"**What it is:** {info['what']}")
-            st.markdown(f"**Why it matters for sectors:** {info['why']}")
-    st.caption(f"Sources: FRED{' (live, refreshed daily)' if is_live else ' (saved snapshot)'}; "
-               'Caldara and Iacoviello Geopolitical Risk Index (monthly).')
+            with st.expander('What it is and why it matters'):
+                st.markdown(f"**What it is:** {info['what']}")
+                st.markdown(f"**Why it matters for sectors:** {info['why']}")
+    st.caption(f"Source: FRED{' (live, refreshed daily)' if is_live else ' (saved snapshot)'}. Policy uncertainty "
+               'and CPI are monthly; the rest are daily.')
+
+    with st.expander('What the scores mean (read this first)'):
+        st.markdown(SCORE_GUIDE)
 
     # Sector tiles
     st.subheader('Sectors')
@@ -727,7 +840,7 @@ def page_sectors():
     with st.expander('How the sector score works'):
         st.markdown(SECTOR_SCORE_HELP)
     if sector_pe_hist is not None and sec in sector_pe_hist:
-        st.line_chart(sector_pe_hist[sec].dropna().rename('Median P/E'), height=200)
+        scaled_line(sector_pe_hist[sec], 'Median P/E', height=220)
 
     members = stocks[stocks['sector'] == sec].copy()
     q = st.text_input('Search this sector', placeholder='Ticker or company name')
@@ -737,11 +850,15 @@ def page_sectors():
     w = members.get('index_weight_pct', pd.Series(0, index=members.index)).fillna(0)
     members['w'] = w
     order = members.groupby('sub_industry')['w'].sum().sort_values(ascending=False)
-    st.caption('Grouped by GICS sub-industry, largest first. Click a row to open the stock page.')
+    st.caption('Grouped by GICS sub-industry, largest first. Click a ticker to open its technicals; the Back '
+               'button there brings you back to this spot.')
     for sub in order.index:
         g = members[members['sub_industry'] == sub].sort_values('w', ascending=False)
+        page_anchor(sub)
         st.markdown(f'**{sub}** · {len(g)} stocks · {order[sub]:.2f}% of the index')
-        stock_table(g if show_all else g.head(10), key=f'sec_{sec}_{sub}')
+        stock_table(g if show_all else g.head(10), key=f'sec_{sec}_{sub}', anchor=sub)
+        st.divider()
+    scroll_back()
 
 
 INF = np.inf
@@ -952,31 +1069,68 @@ def page_screener():
 
 
 FACTORS = {'yield_10y': ('10-year Treasury yield', ['any', 'lower', 'same', 'higher']),
+           'fed': ('Fed interest rate', ['any', 'cutting', 'holding', 'raising']),
            'inflation': ('Inflation', ['any', 'lower', 'same', 'higher']),
            'oil': ('Oil price', ['any', 'lower', 'same', 'higher']),
-           'geopolitical': ('Geopolitical conflict', ['any', 'lower', 'same', 'higher']),
            'growth': ('Economic growth', ['any', 'slowing', 'same', 'faster']),
-           'policy_uncertainty': ('Policy uncertainty (e.g. a new administration)', ['any', 'lower', 'same', 'higher'])}
-DIRECTION = {'higher': 1, 'lower': -1, 'same': 0, 'any': 0, 'slowing': 1, 'faster': -1}
+           'geopolitical': ('Geopolitical conflict', ['any', 'lower', 'same', 'higher'])}
+DIRECTION = {'higher': 1, 'lower': -1, 'same': 0, 'any': 0, 'slowing': 1, 'faster': -1,
+             'raising': 1, 'cutting': -1, 'holding': 0}
 
 
-def run_scenario(outlook, min_years=3):
-    match = pd.Series(True, index=states.index)
-    for k, v in outlook.items():
-        if v != 'any':
-            match &= states[k] == v
-    months = states.index[match.fillna(False)]
-    rel = fwd_rel.loc[fwd_rel.index.intersection(months)]
-    table = pd.DataFrame({'Average vs SPY (%)': rel.mean(), 'Beat SPY (% of months)': (rel > 0).mean() * 100,
-                          'Months': rel.notna().sum()})
+FACTOR_HELP = {
+    'fed': 'The Fed funds rate (FRED). "Cutting" means the Fed lowered it by half a percent or more over the next '
+           '12 months (for example, from 4.5% to 3.75%); "raising" means it rose by that much; otherwise "holding".',
+    'yield_10y': 'The 10-year U.S. Treasury yield (FRED). "Higher" means it rose by more than half a percent over the '
+                 'next 12 months (for example, from 4.0% to 4.6%); "lower" means it fell by more than that; '
+                 'anything in between is "same".',
+    'inflation': 'The 12-month CPI inflation rate (FRED). "Higher" means the inflation rate itself rose by more than '
+                 '1% over the next 12 months (for example, from 3.0% to 4.2%); "lower" means it fell by more than 1%.',
+    'oil': 'The price of WTI crude oil (FRED). "Higher" means up 20% or more over the next 12 months; "lower" means '
+           'down 20% or more.',
+    'geopolitical': 'The Caldara-Iacoviello Geopolitical Risk Index, which counts newspaper articles about wars, '
+                    'terrorism and military tension. "Higher" means its average over the next 12 months was at least '
+                    '15% above the previous 12 months; "lower" means at least 15% below.',
+    'growth': 'Measured by the unemployment rate (FRED). "Slowing" means unemployment rose by half a percent or more '
+              'over the next 12 months (for example, from 4.0% to 4.5%); "faster" means it fell by that much.',
+    'policy_uncertainty': 'The Economic Policy Uncertainty Index (Baker, Bloom and Davis) measures how often major '
+                          'newspapers write about uncertainty over taxes, regulation, trade, government spending and '
+                          'the Fed. It spiked around the 2008 financial crisis, the 2011 debt-ceiling fight, the 2016 '
+                          'election and Brexit, and the 2020 pandemic. "Higher" means its 12-month average rose at '
+                          'least 15% versus the year before; "lower" means it fell at least 15%.',
+}
+
+
+def episodes(months):
+    """Group back-to-back matching months into separate episodes (one stretch of history = one episode)."""
+    months = pd.DatetimeIndex(sorted(months))
+    if not len(months):
+        return []
+    m = months.year * 12 + months.month
+    ids = np.cumsum(np.r_[True, np.diff(m) != 1])
+    return [months[ids == i] for i in np.unique(ids)]
+
+
+def episode_label(e):
+    return f'{e[0]:%b %Y}' if len(e) == 1 else f'{e[0]:%b %Y} – {e[-1]:%b %Y}'
+
+
+def run_scenario(outlook, min_eps=3):
+    """Average each sector's 12-month return vs SPY within each past episode, then across episodes (each counts once)."""
+    eps = episodes(match_months(outlook))
+    if not eps:
+        return pd.DataFrame(), 0, [], ''
+    per = pd.DataFrame({i: fwd_rel.loc[e].mean() for i, e in enumerate(eps)}).T
+    have = per.notna().sum()
+    table = pd.DataFrame({'Average vs SPY (%)': per.mean().round(1),
+                          'Beat SPY in': per.gt(0).sum().astype(int).astype(str) + ' of ' + have.astype(str) + ' periods'})
     table.index = [ETF_SECTOR.get(e, e) for e in table.index]
-    n_years = len(set(d.year for d in rel.index))
-    warn = (f'Small sample: only {len(rel)} matching months across about {n_years} separate years. '
-            'Treat this as a weak signal.' if n_years < min_years else '')
-    return table.sort_values('Average vs SPY (%)', ascending=False).round(1), len(rel), n_years, warn
+    warn = (f'Only {len(eps)} past period{"s" if len(eps) != 1 else ""} match. Treat this as a weak signal.'
+            if len(eps) < min_eps else '')
+    return table.sort_values('Average vs SPY (%)', ascending=False), len(eps), eps, warn
 
 
-FACTOR_SHORT = {'yield_10y': '10-yr yield', 'inflation': 'Inflation', 'oil': 'Oil', 'geopolitical': 'Geopolitical risk',
+FACTOR_SHORT = {'fed': 'Fed rate', 'yield_10y': '10-yr yield', 'inflation': 'Inflation', 'oil': 'Oil', 'geopolitical': 'Geopolitical risk',
                 'growth': 'Growth', 'policy_uncertainty': 'Policy uncertainty'}
 
 
@@ -994,42 +1148,56 @@ def single_factor_history():
     cols, counts = {}, {}
     for k, (label, opts) in FACTORS.items():
         for v in opts:
-            if v in ('any', 'same'):
+            if v in ('any', 'same', 'holding'):
                 continue
-            months = match_months({k: v})
-            rel = fwd_rel.loc[months]
+            eps = episodes(match_months({k: v}))
             name = f'{FACTOR_SHORT[k]} {v}'
-            cols[name] = rel.mean()
-            counts[name] = (len(rel), len(set(d.year for d in rel.index)))
+            cols[name] = (pd.DataFrame({i: fwd_rel.loc[e].mean() for i, e in enumerate(eps)}).T.mean()
+                          if eps else pd.Series(np.nan, index=fwd_rel.columns))
+            counts[name] = len(eps)
     t = pd.DataFrame(cols)
     t.index = [ETF_SECTOR.get(e, e) for e in t.index]
     return t.round(1), counts
 
 
+def outlook_selectors(store, prefix):
+    """Six outlook dropdowns. Each choice is saved the moment it is picked and every dropdown is rebuilt from
+    the saved choices, so changing one never resets another."""
+    saved = ss.setdefault(store, {k: 'any' for k in FACTORS})
+    for k in FACTORS:
+        saved.setdefault(k, 'any')
+
+    def _save(k):
+        saved[k] = ss[f'{prefix}_{k}']
+
+    def _reset():
+        for k in FACTORS:
+            saved[k] = 'any'
+            ss.pop(f'{prefix}_{k}', None)
+
+    cols = st.columns(3)
+    for i, (k, (label, opts)) in enumerate(FACTORS.items()):
+        cur = saved[k] if saved[k] in opts else 'any'
+        cols[i % 3].selectbox(label, opts, index=opts.index(cur), key=f'{prefix}_{k}', on_change=_save,
+                              args=(k,), help=FACTOR_HELP[k])
+    st.button('Reset all to "any"', key=f'{prefix}_reset', on_click=_reset)
+    return {k: saved[k] for k in FACTORS}
+
+
 def page_scenarios():
     st.title('Scenarios')
-    st.warning(SCENARIO_DISCLAIMER)
-    st.caption('Set your outlook for the next 12 months. Factors left on "any" are ignored. The engine finds past '
-               'months since 1999 when the same thing happened over the following year, and ranks sectors by '
-               'their return minus SPY over those 12 months. The number next to each choice is how many past '
-               'months match it together with your other choices.')
-    current = {k: ss.get(f'sc_{k}', 'any') for k in FACTORS}
-    cols = st.columns(3)
-    outlook = {}
-    for i, (k, (label, opts)) in enumerate(FACTORS.items()):
-        def _fmt(v, k=k):
-            if v == 'any':
-                return 'any'
-            n = len(match_months({**current, k: v}))
-            return f"{v} ({n} month{'s' if n != 1 else ''})" if n else f'{v} (no past matches)'
-        outlook[k] = cols[i % 3].selectbox(label, opts, key=f'sc_{k}', format_func=_fmt)
-    table, n, years, warn = run_scenario(outlook)
-    c = st.columns(2)
-    c[0].metric('Matching past months', n)
-    c[1].metric('Separate years they cover', years)
+    st.caption(SCENARIO_DISCLAIMER)
+    st.caption('Set your outlook for the next 12 months; leave a factor on "any" to ignore it. SectorGauge finds the '
+               'times since 1999 when that actually happened and shows how each sector did over the following year '
+               'compared with SPY. Hover the ? next to a factor to see exactly how it is measured.')
+    outlook = outlook_selectors('scenario', 'scn')
+    chosen = any(v != 'any' for v in outlook.values())
+    table, n, eps, warn = run_scenario(outlook) if chosen else (pd.DataFrame(), 0, [], '')
+    if chosen and n:
+        st.caption(f'Based on {n} separate past period{"s" if n != 1 else ""} when this happened.')
 
     # Do these moves usually happen together?
-    active = {k: v for k, v in outlook.items() if v not in ('any', 'same')}
+    active = {k: v for k, v in outlook.items() if v not in ('any', 'same', 'holding')}
     if len(active) >= 2:
         notes = []
         items = list(active.items())
@@ -1043,16 +1211,15 @@ def page_scenarios():
                     share = (base[kb] == vb).mean() * 100
                     notes.append((share, f'When **{FACTOR_SHORT[ka].lower()} was {va}**, '
                                          f'{FACTOR_SHORT[kb].lower()} was also {vb} in **{share:.0f}%** of those months.'))
-        notes = sorted(set(notes))[:4]
-        with st.container(border=True):
-            st.markdown('**Do these moves usually happen together?**')
-            for share, text in notes:
-                st.markdown(('⚠️ ' if share < 15 else '') + text)
-            if notes and notes[0][0] < 15:
-                st.caption('Under 15% means this combination is historically unusual (for example, oil falling while '
-                           'inflation rises), so the sample is small. Consider leaving one of them on "any".')
+        notes = sorted(set(notes))
+        if notes and notes[0][0] < 15:
+            st.warning('**Unusual combination:** ' + notes[0][1].replace('**', '') + ' These moves rarely happen '
+                       'together, so few past periods match. Consider leaving one of them on "any".')
 
-    if n == 0:
+    if not chosen:
+        st.info('Pick at least one factor above to see how sectors did in similar past periods. The table at the '
+                'bottom of this page shows each factor on its own.')
+    elif n == 0:
         st.error('No past period matches this exact combination. Set fewer factors to "any".')
     else:
         if warn:
@@ -1063,61 +1230,103 @@ def page_scenarios():
         fig.update_layout(coloraxis_showscale=False, margin=dict(l=10, r=10, t=10, b=10))
         st.plotly_chart(fig, width='stretch')
         st.dataframe(table, width='stretch')
+        spy_m = etf['SPY'].resample('ME').last()
+        spy_f = (spy_m.shift(-12) / spy_m - 1) * 100
+        rows = []
+        for e in eps:
+            r_ = fwd_rel.loc[e].mean().dropna()
+            r_.index = [ETF_SECTOR.get(x, x) for x in r_.index]
+            rows.append({'When it happened': episode_label(e),
+                         'SPY over the next 12 months (%)': round(spy_f.reindex(e).mean(), 1),
+                         'Best sector vs SPY': f'{r_.idxmax()} ({r_.max():+.1f}%)' if len(r_) else '—',
+                         'Worst sector vs SPY': f'{r_.idxmin()} ({r_.min():+.1f}%)' if len(r_) else '—'})
+        with st.expander(f'See the {n} past periods behind this result'):
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch')
 
     if active and macro_betas is not None:
-        st.subheader('Most sensitive stocks to this outlook')
-        st.caption('From each stock\'s monthly sensitivity to the factors since 2007, after removing the overall '
+        exp = st.expander('Stocks most affected by this outlook')
+        exp.caption('From each stock\'s monthly sensitivity to the factors since 2007, after removing the overall '
                    'market\'s effect. Higher = historically helped by these moves.')
-        s_ = sum(DIRECTION[v] * macro_betas['growth_unemp' if k == 'growth' else k] for k, v in active.items())
+        cols_b = {k: ('growth_unemp' if k == 'growth' else k) for k in active}
+        s_ = sum(DIRECTION[v] * macro_betas[cols_b[k]] for k, v in active.items() if cols_b[k] in macro_betas)
         s_ = pd.Series(s_, index=macro_betas.index).dropna().sort_values(ascending=False)
         names = stocks['name'].reindex(s_.index)
-        c = st.columns(2)
-        c[0].markdown('**Historically helped**')
-        c[0].dataframe(pd.DataFrame({'Name': names.head(10), 'Sensitivity': s_.head(10).round(2)}), width='stretch')
-        c[1].markdown('**Historically hurt**')
-        c[1].dataframe(pd.DataFrame({'Name': names.tail(10), 'Sensitivity': s_.tail(10).round(2)}), width='stretch')
+        c = exp.columns(2)
+        for col, title, part in [(c[0], 'Historically helped', s_.head(10)), (c[1], 'Historically hurt', s_.tail(10))]:
+            col.markdown(f'**{title}** (click a row to open)')
+            k = f"sens_{title}_{ss.get('ed_n', 0)}"
+            col.dataframe(pd.DataFrame({'Ticker': part.index, 'Name': names.reindex(part.index).values,
+                                        'Sensitivity': part.round(2).values}),
+                          key=k, hide_index=True, width='stretch', selection_mode='single-row',
+                          on_select=partial(_table_select, k, list(part.index)))
 
-    st.subheader('What history says, one factor at a time')
-    st.caption('Each column is one move over a 12-month period since 1999. Each cell is the sector\'s average return '
-               'minus SPY over those same 12 months (green = beat SPY). Use this to check your instincts, for '
-               'example "when oil rises, energy outperforms."')
-    hist, counts = single_factor_history()
-    hist.columns = [f'{c} ({counts[c][0]} mo, {counts[c][1]} yrs)' for c in hist.columns]
-    fig = px.imshow(hist, text_auto='.1f', color_continuous_scale='RdYlGn', color_continuous_midpoint=0,
-                    aspect='auto', height=520)
-    fig.update_layout(margin=dict(l=10, r=10, t=10, b=10), coloraxis_showscale=False)
-    fig.update_xaxes(tickangle=-35)
-    st.plotly_chart(fig, width='stretch')
+    with st.expander('What history says, one factor at a time'):
+        st.caption('Each column is one move over a 12-month period since 1999, with the number of separate past '
+                   'periods behind it. Each cell is the sector\'s average 12-month return minus SPY (green = beat SPY). '
+                   'Use it to check your instincts, for example "when oil rises, energy outperforms."')
+        hist, counts = single_factor_history()
+        hist.columns = [f'{c} ({counts[c]} periods)' for c in hist.columns]
+        fig = px.imshow(hist, text_auto='.1f', color_continuous_scale='RdYlGn', color_continuous_midpoint=0,
+                        aspect='auto', height=520)
+        fig.update_layout(margin=dict(l=10, r=10, t=10, b=10), coloraxis_showscale=False)
+        fig.update_xaxes(tickangle=-35)
+        st.plotly_chart(fig, width='stretch')
 
-    st.subheader('How sectors move together (last 5 years, monthly)')
-    fig = px.imshow(corr, text_auto='.2f', color_continuous_scale='RdBu_r', zmin=-1, zmax=1, aspect='auto', height=520)
-    fig.update_layout(margin=dict(l=10, r=10, t=10, b=10))
-    st.plotly_chart(fig, width='stretch')
-    st.caption('Lower numbers mean two sectors move more independently, which helps diversification.')
-    st.subheader('Crash performance: worst peak-to-trough fall (%)')
-    st.dataframe(sector_crash, width='stretch')
+    with st.expander('How sectors move together, and how they held up in crashes'):
+        fig = px.imshow(corr, text_auto='.2f', color_continuous_scale='RdBu_r', zmin=-1, zmax=1, aspect='auto',
+                        height=520)
+        fig.update_layout(margin=dict(l=10, r=10, t=10, b=10))
+        st.plotly_chart(fig, width='stretch')
+        st.caption('Correlation of monthly returns over the last 5 years. Lower numbers mean two sectors move more '
+                   'independently, which helps diversification.')
+        st.markdown('**Worst peak-to-trough fall in each crash (%)**')
+        st.dataframe(sector_crash, width='stretch')
 
 
-def diversification(holdings, w):
-    """0-100 diversification score from 4 parts, plus plain-English reasons for what drags it down."""
+def diversification(holdings, w, groups, prices):
+    """0-100 diversification score from 4 parts, plus plain-English reasons for what drags it down.
+    groups = sector (stocks) or 'Other: <type>' (bonds, gold, ...)."""
     n = len(holdings)
-    sec_w = w.groupby(stocks.loc[holdings, 'sector']).sum() * 100
+    sec_w = w.groupby(groups.reindex(holdings)).sum() * 100
     parts = {'Number of holdings': min(100.0, n / 20 * 100),
              'Largest sector weight': lin(sec_w.max(), 60, 25),
-             'Largest single-stock weight': lin(w.max() * 100, 25, 5)}
-    rets = stock_close[[h for h in holdings if h in stock_close]].iloc[-756:].pct_change(fill_method=None)
+             'Largest single-holding weight': lin(w.max() * 100, 25, 5)}
+    rets = prices[[h for h in holdings if h in prices]].iloc[-756:].pct_change(fill_method=None)
     avg_corr = np.nan
     if rets.shape[1] >= 2:
         cm = rets.corr().values
-        avg_corr = cm[np.triu_indices_from(cm, k=1)].mean()
+        avg_corr = np.nanmean(cm[np.triu_indices_from(cm, k=1)])
         parts['Average correlation between holdings'] = lin(avg_corr, 0.8, 0.3)
     score = round(np.mean(list(parts.values())))
     reasons = {'Number of holdings': f'Only {n} holdings; about 20-30 removes most single-company risk.',
                'Largest sector weight': f'{sec_w.idxmax()} is {sec_w.max():.0f}% of the basket.',
-               'Largest single-stock weight': f'Largest position is {w.max() * 100:.0f}% of the basket.',
+               'Largest single-holding weight': f'Largest position is {w.max() * 100:.0f}% of the basket.',
                'Average correlation between holdings': f'Holdings move together (average correlation {avg_corr:.2f}).'}
     drags = [reasons[k] for k, v in parts.items() if v < 60]
     return score, parts, drags, sec_w
+
+
+def basket_weights(holdings):
+    """Holdings with a Target % keep it; the rest share what is left (high conviction counts double)."""
+    tg = {t: float(ss.target[t]) for t in holdings if pd.notna(ss.target.get(t)) and float(ss.target[t]) >= 0}
+    auto = [t for t in holdings if t not in tg]
+    pinned = sum(tg.values())
+    note = ''
+    if pinned > 100 or (pinned > 0 and not auto):
+        scale = 100 / pinned if pinned else 0
+        if pinned > 100:
+            note = f'Your targets add up to {pinned:.0f}%, so they were scaled down to fit 100%.'
+        elif pinned < 100:
+            note = f'Your targets add up to {pinned:.0f}% and every holding has one, so they were scaled up to 100%.'
+        w = {t: v * scale for t, v in tg.items()}
+        w.update({t: 0.0 for t in auto})
+    else:
+        rest = 100 - pinned
+        mult = {t: 2.0 if ss.conviction.get(t) else 1.0 for t in auto}
+        tot = sum(mult.values()) or 1
+        w = dict(tg)
+        w.update({t: rest * m / tot for t, m in mult.items()})
+    return pd.Series(w).reindex(holdings).fillna(0) / 100, note
 
 
 def backtest_stats(r, rf):
@@ -1132,28 +1341,45 @@ def backtest_stats(r, rf):
 
 def page_basket():
     st.title('My Basket')
-    st.caption('Your three lists. Only the Interested list is treated as the basket for weights and the backtest.')
+    st.caption('Your three lists. The Interested list (stocks plus any other investments you add) is the basket '
+               'used for weights, diversification and the backtest.')
+    ss.setdefault('alt_hold', [])
+    ss.setdefault('target', {})
 
     def _quick_add():
         for t in ss.get('quick_add', []):
             ss.choice[t] = 'Interested'
         ss.quick_add = []
-    c = st.columns([2, 1])
-    c[0].multiselect('Quick add to Interested', list(stocks.index), key='quick_add', on_change=_quick_add,
+
+    def _alt_add():
+        for t in ss.get('alt_add', []):
+            if t not in ss.alt_hold:
+                ss.alt_hold.append(t)
+        ss.alt_add = []
+    c = st.columns([2, 2, 2])
+    c[0].multiselect('Quick add stocks', list(stocks.index), key='quick_add', on_change=_quick_add,
                      placeholder='Type tickers')
-    up = c[1].file_uploader('Load a saved basket (CSV from Export)', type='csv', key=f"imp_{ss.get('imp_n', 0)}")
+    c[1].multiselect('Add other investments', list(ALTS), key='alt_add', on_change=_alt_add,
+                     format_func=lambda t: f'{t} — {ALTS[t][0]}', placeholder='Bonds, gold, Bitcoin...')
+    up = c[2].file_uploader('Load a saved basket (CSV from Export)', type='csv', key=f"imp_{ss.get('imp_n', 0)}")
     if up is not None:
         try:
             saved = pd.read_csv(up, index_col=0)
             n_loaded = 0
             for t, row in saved.iterrows():
+                tgt = row.get('target_pct', np.nan)
                 if t in stocks.index and row.get('list') in LISTS:
                     ss.choice[t] = row['list']
-                    ss.conviction[t] = str(row.get('high_conviction', False)).lower() == 'true'
-                    ss.fine[t] = float(row.get('fine_tune', 1.0)) if pd.notna(row.get('fine_tune', 1.0)) else 1.0
-                    n_loaded += 1
+                elif t in ALTS and t not in ss.alt_hold:
+                    ss.alt_hold.append(t)
+                else:
+                    continue
+                ss.conviction[t] = str(row.get('high_conviction', False)).lower() == 'true'
+                if pd.notna(tgt):
+                    ss.target[t] = float(tgt)
+                n_loaded += 1
             ss.imp_n = ss.get('imp_n', 0) + 1
-            ss.import_msg = f'Loaded {n_loaded} stocks from your file.'
+            ss.import_msg = f'Loaded {n_loaded} holdings from your file.'
             st.rerun()
         except Exception:
             st.error('Could not read that file. Use a CSV made with the Export button.')
@@ -1165,60 +1391,107 @@ def page_basket():
         with st.expander(f'{name} — {len(members)} stocks'):
             if members:
                 d = stocks.loc[members]
-                st.dataframe(pd.DataFrame({'Name': d['name'], 'Composite': d['composite_score'],
+                k = f"lst_{name}_{ss.get('ed_n', 0)}"
+                st.dataframe(pd.DataFrame({'Ticker': members, 'Name': d['name'].values,
+                                           'Composite': d['composite_score'].values,
                                            'Reasons': np.where(name == 'Short watch', d['cons'], d['pros'])}),
-                             width='stretch')
-                st.caption('Open a stock page:')
-                link_buttons(members, key=f'lnk_{name}')
+                             key=k, hide_index=True, width='stretch', selection_mode='single-row',
+                             on_select=partial(_table_select, k, members))
+                st.caption('Click a row to open the stock page.')
 
-    hold = [t for t, v in ss.choice.items() if v == 'Interested' and t in stocks.index]
-    st.subheader(f'Interested — {len(hold)} stocks')
+    stock_hold = [t for t, v in ss.choice.items() if v == 'Interested' and t in stocks.index]
+    alt_hold = [t for t in ss.alt_hold if t in ALTS]
+    hold = stock_hold + alt_hold
+    st.subheader(f'Interested — {len(stock_hold)} stocks, {len(alt_hold)} other investments')
     if not hold:
-        st.info('Add stocks from the Screener, a sector page, a stock page, or the quick-add box above.')
+        st.info('Add stocks from the Screener, a sector page, a stock page or the quick-add box above, and other '
+                'investments from the box above or the Other investments page.')
         return
-    st.caption('Click a ticker to open its stock page. A Back button there returns you here.')
-    link_buttons(hold, key='lnk_interested')
-    d = stocks.loc[hold]
+
+    # Prices for everything in the basket (stocks: saved daily history; others: live daily history)
+    prices = stock_close.copy()
+    altp = alt_prices() if alt_hold else None
+    if altp is not None:
+        prices = prices.join(altp[[t for t in alt_hold if t in altp]].reindex(prices.index, method='ffill'))
+    spy_r_all = etf['SPY'].reindex(prices.index).pct_change(fill_method=None)
+
+    def alt_beta(t):
+        if t not in prices:
+            return np.nan
+        r_ = pd.concat([prices[t].pct_change(fill_method=None), spy_r_all], axis=1).iloc[-756:].dropna()
+        return r_.cov().iloc[0, 1] / r_.iloc[:, 1].var() if len(r_) > 250 else np.nan
+
+    info = pd.DataFrame(index=hold)
+    info['name'] = [stocks.loc[t, 'name'] if t in stocks.index else ALTS[t][0] for t in hold]
+    info['group'] = [stocks.loc[t, 'sector'] if t in stocks.index else f'Other: {ALTS[t][1]}' for t in hold]
+    info['beta'] = [stocks.loc[t, 'beta'] if t in stocks.index else alt_beta(t) for t in hold]
+    info['composite'] = [stocks.loc[t, 'composite_score'] if t in stocks.index else np.nan for t in hold]
+    info['safety'] = [stocks.loc[t, 'safety_score'] if t in stocks.index else np.nan for t in hold]
+    info['why'] = [stocks.loc[t, 'pros'] if t in stocks.index else ALTS[t][2].split('. ')[0] + '.' for t in hold]
+
+    st.caption('**Setting weights:** type a **Target %** for any holding to lock it (for example, Lennar 10). '
+               'Holdings left blank share whatever is left, and **High conviction** gives one of them double '
+               'the share. Tick **Open** to see a stock\'s page; its Back button returns you here.')
+    link_buttons(stock_hold, key='lnk_interested')
+    bkey = f"basket_{abs(hash(tuple(hold))) % 10**8}_{ss.get('ed_n', 0)}"
     ed = st.data_editor(pd.DataFrame({
-        'Ticker': hold, 'Name': d['name'].values, 'Sector': d['sector'].values,
+        'Open': [False] * len(hold),
+        'Ticker': hold, 'Name': info['name'].values, 'Sector / type': info['group'].values,
+        'Target %': [ss.target.get(t, np.nan) for t in hold],
         'High conviction': [ss.conviction.get(t, False) for t in hold],
-        'Fine-tune': [ss.fine.get(t, 1.0) for t in hold],
-        'Composite': d['composite_score'].values, 'Safety': d['safety_score'].values,
-        'Reasons (pros)': d['pros'].values, 'Remove': [False] * len(hold)}),
-        key=f'basket_{abs(hash(tuple(hold))) % 10**8}', hide_index=True, width='stretch',
-        disabled=['Ticker', 'Name', 'Sector', 'Composite', 'Safety', 'Reasons (pros)'],
-        column_config={'Fine-tune': st.column_config.NumberColumn(min_value=0.25, max_value=3.0, step=0.25,
-                                                                  help='Multiplies the weight'),
-                       'High conviction': st.column_config.CheckboxColumn(help='Doubles the weight')})
+        'Composite': info['composite'].values, 'Safety': info['safety'].values,
+        'Why': info['why'].values, 'Remove': [False] * len(hold)}),
+        key=bkey, hide_index=True, width='stretch', on_change=partial(_editor_open, bkey, stock_hold + [None] * len(alt_hold)),
+        disabled=['Ticker', 'Name', 'Sector / type', 'Composite', 'Safety', 'Why'],
+        column_config={'Open': st.column_config.CheckboxColumn(width='small'),
+                       'Target %': st.column_config.NumberColumn(min_value=0, max_value=100, step=0.5, format='%.1f',
+                                                                 help='Leave blank for automatic'),
+                       'High conviction': st.column_config.CheckboxColumn(help='Gets double the automatic share')})
     for _, r in ed.iterrows():
-        ss.conviction[r['Ticker']] = bool(r['High conviction'])
-        ss.fine[r['Ticker']] = float(r['Fine-tune'] or 1.0)
+        t = r['Ticker']
+        ss.conviction[t] = bool(r['High conviction'])
+        if pd.notna(r['Target %']):
+            ss.target[t] = float(r['Target %'])
+        else:
+            ss.target.pop(t, None)
         if r['Remove']:
-            ss.choice.pop(r['Ticker'], None)
+            ss.choice.pop(t, None)
+            if t in ss.alt_hold:
+                ss.alt_hold.remove(t)
+            ss.target.pop(t, None)
             st.rerun()
 
-    mult = pd.Series({t: (2 if ss.conviction.get(t) else 1) * ss.fine.get(t, 1.0) for t in hold})
-    w = mult / mult.sum()
-    beta = (w * stocks.loc[hold, 'beta']).sum() / w[stocks.loc[hold, 'beta'].notna()].sum()
-    score, parts, drags, sec_w = diversification(hold, w)
+    w, note = basket_weights(hold)
+    if note:
+        st.warning(note)
+    wt = pd.DataFrame({'Name': info['name'], 'Weight %': (w * 100).round(1),
+                       'Set by': ['your target' if t in ss.target else ('auto, high conviction' if ss.conviction.get(t)
+                                                                       else 'automatic') for t in hold]})
+    st.markdown('**Final weights**')
+    st.dataframe(wt.sort_values('Weight %', ascending=False), width='stretch')
+
+    b_ok = info['beta'].notna()
+    beta = (w[b_ok] * info.loc[b_ok, 'beta']).sum() / w[b_ok].sum() if w[b_ok].sum() else np.nan
+    score, parts, drags, sec_w = diversification(hold, w, info['group'], prices)
     c = st.columns(4)
     c[0].metric('Holdings', len(hold))
     c[1].metric('Basket beta', fmt(beta, '{:.2f}'))
-    c[2].metric('Largest sector', f'{sec_w.idxmax()} ({sec_w.max():.0f}%)')
+    c[2].metric('Largest sector or type', f'{sec_w.idxmax()} ({sec_w.max():.0f}%)')
     c[3].metric('Diversification score', f'{score} / 100')
     if len(hold) < 15:
-        st.warning(f'Only {len(hold)} stocks. About 20 is the suggested minimum.')
+        st.warning(f'Only {len(hold)} holdings. About 20 is the suggested minimum.')
     if sec_w.max() > 40:
-        st.warning(f'{sec_w.max():.0f}% is in {sec_w.idxmax()}, more than 40% in one sector.')
+        st.warning(f'{sec_w.max():.0f}% is in {sec_w.idxmax()}, more than 40% in one group.')
     if drags:
         st.markdown('**What drags the diversification score down:**\n' + '\n'.join(f'- {x}' for x in drags))
-    st.dataframe(pd.DataFrame({'Part': list(parts), 'Score': [round(v) for v in parts.values()]}),
-                 hide_index=True, width='content')
+    with st.expander('How the diversification score is built'):
+        st.dataframe(pd.DataFrame({'Part': list(parts), 'Score': [round(v) for v in parts.values()]}),
+                     hide_index=True, width='content')
 
     st.subheader('Backtest against SPY')
     years = st.radio('Period', [3, 5, 10], index=1, horizontal=True, format_func=lambda y: f'{y} years')
-    start = stock_close.index.max() - pd.DateOffset(years=years)
-    r = stock_close.loc[start:, [h for h in hold if h in stock_close]].pct_change(fill_method=None).iloc[1:]
+    start = prices.index.max() - pd.DateOffset(years=years)
+    r = prices.loc[start:, [h for h in hold if h in prices]].pct_change(fill_method=None).iloc[1:]
     ww = w.reindex(r.columns)
     port = (r.fillna(0) * ww).sum(axis=1) / r.notna().mul(ww).sum(axis=1)
     spy_r = etf['SPY'].reindex(r.index).pct_change(fill_method=None).fillna(0)
@@ -1229,16 +1502,27 @@ def page_basket():
     s_s, curve_s = backtest_stats(spy_r, rf)
     st.dataframe(pd.DataFrame({'Basket': s_p, 'SPY': s_s}).round(2), width='content')
     st.line_chart(pd.DataFrame({'Basket': curve_p, 'SPY': curve_s}), height=300)
-    st.caption('Weights are held constant (rebalanced daily). Survivorship bias: the backtest uses stocks that are '
-               'in the S&P 500 today, so past results look better than they would have in real time. '
-               'Sharpe ratio uses the average fed funds rate as the risk-free rate.')
+    st.caption('Weights are held constant (rebalanced daily). A holding with a shorter history (for example, '
+               'Bitcoin before 2014) only counts from when its prices start. Survivorship bias: the backtest uses '
+               'stocks that are in the S&P 500 today, so past results look better than they would have in real '
+               'time. Sharpe ratio uses the average fed funds rate as the risk-free rate.')
 
-    export = stocks.loc[[t for t in ss.choice if t in stocks.index],
-                        ['name', 'sector', 'composite_score', 'safety_score', 'tier', 'pros', 'cons']].copy()
-    export.insert(0, 'list', [ss.choice[t] for t in export.index])
-    export.insert(1, 'weight_pct', (w.reindex(export.index) * 100).round(2))
-    export.insert(2, 'high_conviction', [bool(ss.conviction.get(t, False)) for t in export.index])
-    export.insert(3, 'fine_tune', [ss.fine.get(t, 1.0) for t in export.index])
+    rows = []
+    for t in list(ss.choice) + alt_hold:
+        is_stock = t in stocks.index
+        if not is_stock and t not in ALTS:
+            continue
+        rows.append({'ticker': t, 'list': ss.choice.get(t, 'Interested'),
+                     'type': 'Stock' if is_stock else 'Other investment',
+                     'name': stocks.loc[t, 'name'] if is_stock else ALTS[t][0],
+                     'sector_or_type': stocks.loc[t, 'sector'] if is_stock else ALTS[t][1],
+                     'weight_pct': round(float(w.get(t, 0)) * 100, 2),
+                     'target_pct': ss.target.get(t, np.nan),
+                     'high_conviction': bool(ss.conviction.get(t, False)),
+                     'composite_score': stocks.loc[t, 'composite_score'] if is_stock else np.nan,
+                     'safety_score': stocks.loc[t, 'safety_score'] if is_stock else np.nan,
+                     'pros': stocks.loc[t, 'pros'] if is_stock else '', 'cons': stocks.loc[t, 'cons'] if is_stock else ''})
+    export = pd.DataFrame(rows).set_index('ticker')
     st.caption('Your lists are not saved when you close the site. Export them, then load the file next time.')
     st.download_button('Export basket as CSV', export.to_csv().encode(), 'sectorgauge_basket.csv', 'text/csv')
 
@@ -1298,10 +1582,10 @@ def alt_scenario(months):
     for t, (name, _, _) in ALTS.items():
         if t not in mth:
             continue
-        rel = ((mth[t].shift(-12) / mth[t] - 1) - spy_f).reindex(months).dropna() * 100
-        if len(rel):
-            rows[name] = {'Average vs SPY (%)': rel.mean(), 'Beat SPY (% of months)': (rel > 0).mean() * 100,
-                          'Months': len(rel)}
+        rel = ((mth[t].shift(-12) / mth[t] - 1) - spy_f) * 100
+        per = pd.Series([rel.reindex(e).mean() for e in episodes(months)]).dropna()
+        if len(per):
+            rows[name] = {'Average vs SPY (%)': per.mean(), 'Beat SPY in': f'{(per > 0).sum()} of {len(per)} periods'}
     return pd.DataFrame(rows).T.sort_values('Average vs SPY (%)', ascending=False).round(1) if rows else None
 
 
@@ -1362,6 +1646,11 @@ def page_alternatives():
     pick = st.selectbox('Investment', list(ALTS), format_func=lambda t: f'{t} — {ALTS[t][0]}', key='alt_pick')
     name, kind, what = ALTS[pick]
     st.markdown(f'**{name}** ({kind}). {what}')
+    ss.setdefault('alt_hold', [])
+    in_basket = pick in ss.alt_hold
+    st.button('✓ In My Basket' if in_basket else f'Add {pick} to My Basket', key=f'alt_add_{pick}',
+              disabled=in_basket, type='primary',
+              on_click=lambda p=pick: ss.alt_hold.append(p) if p not in ss.alt_hold else None)
     bars = live_ohlc(pick)
     if bars is not None:
         fig, _ = daily_bar_chart(pick, bars)
@@ -1382,15 +1671,14 @@ def page_alternatives():
         st.dataframe(pd.DataFrame({name: crash, 'S&P 500 (SPY)': spy_c}).round(1), width='stretch')
 
     st.subheader('How these investments did in past macro scenarios')
-    st.caption('Same method as the Scenarios page: past months since 1999 when your outlook happened over the '
-               'following year, and each investment\'s 12-month return minus SPY over those months. Funds that '
-               'started later (for example, Bitcoin in 2014) cover fewer months.')
-    cols = st.columns(3)
-    outlook = {k: cols[i % 3].selectbox(label, opts, key=f'alt_sc_{k}') for i, (k, (label, opts)) in enumerate(FACTORS.items())}
+    st.caption('Same method as the Scenarios page: separate past episodes since 1999 when your outlook happened, '
+               'and each investment\'s 12-month return minus SPY, with each episode counted once. Funds that started '
+               'later (for example, Bitcoin in 2014) cover fewer episodes.')
+    outlook = outlook_selectors('alt_outlook', 'altn')
     if any(v != 'any' for v in outlook.values()):
         months = match_months(outlook)
         t_ = alt_scenario(months)
-        st.metric('Matching past months', len(months))
+        st.caption(f'Based on {len(episodes(months))} separate past periods when this happened.')
         if t_ is None or not len(t_):
             st.error('No past period matches this combination. Set fewer factors to "any".')
         else:
@@ -1400,11 +1688,13 @@ def page_alternatives():
     hist = {}
     for k, (label, opts) in FACTORS.items():
         for v in opts:
-            if v in ('any', 'same'):
+            if v in ('any', 'same', 'holding'):
                 continue
             mm = match_months({k: v})
-            hist[f'{FACTOR_SHORT[k]} {v}'] = {ALTS[t][0]: (((mth[t].shift(-12) / mth[t] - 1) - spy_f).reindex(mm).dropna() * 100).mean()
-                                              for t in ALTS if t in mth}
+            eps_ = episodes(mm)
+            hist[f'{FACTOR_SHORT[k]} {v} ({len(eps_)} periods)'] = {
+                ALTS[t][0]: pd.Series([(((mth[t].shift(-12) / mth[t] - 1) - spy_f) * 100).reindex(e).mean()
+                                       for e in eps_]).mean() for t in ALTS if t in mth}
     hist = pd.DataFrame(hist).round(1)
     st.markdown('**One factor at a time: average 12-month return vs SPY after each move** (green = beat SPY)')
     fig = px.imshow(hist, text_auto='.1f', color_continuous_scale='RdYlGn', color_continuous_midpoint=0,
@@ -1422,7 +1712,8 @@ def page_stock():
     r = stocks.loc[t]
     prev = ss.get('prev_page')
     if prev and prev != 'Stock page':
-        st.button(f'← Back to {prev}', on_click=lambda: ss.update(page=prev))
+        st.button(f'← Back to {prev}', type='primary',
+                  on_click=lambda: ss.update(page=prev, scroll_to=ss.get('return_anchor')))
     st.title(f"{t} — {r['name']}")
     st.caption(f"{r['sector']} · {r['sub_industry']} · {fmt(r.get('index_weight_pct'), '{:.2f}')}% of the index"
                + (f" · Themes: {r['themes']}" if r.get('themes') else ''))
@@ -1436,9 +1727,12 @@ def page_stock():
         b[i].button(f'Add to {name}', key=f'add_{name}', on_click=lambda n=name: ss.choice.update({t: n}),
                     type='primary' if ss.choice.get(t) == name else 'secondary')
 
-    tabs = st.tabs(['Valuation', 'Technicals', 'Balance sheet', 'Quality and moat', 'Safety',
-                    'Macro sensitivity', 'Pros and cons'])
-    with tabs[0]:
+    SECTIONS = ['Technicals', 'Valuation', 'Balance sheet', 'Quality and moat', 'Safety',
+                'Macro sensitivity', 'Pros and cons']
+    ss.setdefault('stock_tab', 'Technicals')
+    section = st.radio('Section', SECTIONS, key='stock_tab', horizontal=True, label_visibility='collapsed')
+    st.divider()
+    if section == 'Valuation':
         c = st.columns(4)
         c[0].metric('P/E', fmt(r['pe']))
         c[1].metric('P/E percentile (5 years)', fmt(r['pe_pct'], '{:.0f}'))
@@ -1457,8 +1751,8 @@ def page_stock():
         if pe_hist is not None:
             h = pe_hist[pe_hist['ticker'] == t].set_index('date')[['pe']].dropna()
             if len(h):
-                st.line_chart(h.rename(columns={'pe': 'P/E (month-end)'}), height=250)
-    with tabs[1]:
+                scaled_line(h['pe'], 'P/E (month-end)', height=250)
+    if section == 'Technicals':
         c = st.columns(4)
         bars = live_ohlc(t)
         rsi_now = rsi(bars['Close']).iloc[-1] if bars is not None else r['rsi_daily']
@@ -1484,9 +1778,9 @@ def page_stock():
                        '(right tick). Middle panel: daily volume. Bottom: RSI(14) on daily closes, with 30 (oversold) '
                        'and 70 (overbought) lines.')
         elif t in stock_close:
-            st.line_chart(stock_close[t].dropna().iloc[-252:].rename('Daily close (saved data)'), height=250)
+            scaled_line(stock_close[t].dropna().iloc[-252:], 'Daily close (saved data)', height=250)
             st.caption('Live daily bars are unavailable right now, so this shows saved daily closes.')
-    with tabs[2]:
+    if section == 'Balance sheet':
         if r['sector'] == 'Financials':
             st.info('Not applicable: for banks and insurers, borrowing is the business, so debt ratios mislead.')
         c = st.columns(4)
@@ -1496,7 +1790,7 @@ def page_stock():
         c[3].metric('Balance sheet score', fmt(r['balance_sheet_score'], '{:.0f}'))
         st.caption('Score = net debt / EBITDA 50%, interest coverage 25%, debt to equity 25%; missing parts are skipped.')
         st.caption('Fixed vs floating debt: not available from SEC summary data (listed as a known limitation).')
-    with tabs[3]:
+    if section == 'Quality and moat':
         c = st.columns(3)
         c[0].metric('Quality and moat score', fmt(r['quality_score'], '{:.0f}'))
         c[1].metric('Hard-to-replicate assets', r.get('moat_type') or 'None identified')
@@ -1520,7 +1814,7 @@ def page_stock():
         st.slider('Your moat rating (opinion, 1 = none, 5 = very wide)', 1, 5, ss.moat.get(t, 3), key=f'moat_{t}',
                   on_change=lambda: ss.moat.update({t: ss[f'moat_{t}']}))
         st.caption('Your moat rating is labeled as your opinion and is not part of the composite score.')
-    with tabs[4]:
+    if section == 'Safety':
         c = st.columns(4)
         c[0].metric('Beta (3 years)', fmt(r['beta'], '{:.2f}'))
         c[1].metric('Volatility (1 year)', f"{fmt(r['volatility_pct'], '{:.0f}')}%")
@@ -1530,7 +1824,7 @@ def page_stock():
                                   index=['2008', 'March 2020', '2022']).round(0))
         st.caption('Safety = beta 35%, volatility 25%, worst drop in past crashes 20%, balance sheet 20%. '
                    'High 67+, Medium 34-66, Low below 34.')
-    with tabs[5]:
+    if section == 'Macro sensitivity':
         if macro_betas is not None and t in macro_betas.index:
             mb = macro_betas.loc[t].drop('sector', errors='ignore').astype(float).rename({
                 'yield_10y': '10-year yield', 'inflation': 'Inflation', 'oil': 'Oil', 'geopolitical': 'Geopolitical risk',
@@ -1542,7 +1836,7 @@ def page_stock():
             st.caption('Monthly returns since 2007 regressed on each factor, with the market\'s return removed.')
         else:
             st.info('Not enough monthly history for this stock.')
-    with tabs[6]:
+    if section == 'Pros and cons':
         c = st.columns(2)
         c[0].markdown('**Pros**\n' + ('\n'.join(f'- {p}' for p in r['pros'].split(' | ')) if r['pros'] else '\n- None'))
         c[1].markdown('**Cons**\n' + ('\n'.join(f'- {p}' for p in r['cons'].split(' | ')) if r['cons'] else '\n- None'))
@@ -1579,7 +1873,11 @@ rerunning the Colab notebooks after new filings.
 and software, defense, space and satellites, payments, power grid and electrification, and electric vehicles. These
 are a hand-made list of companies for browsing, not data, and they do not affect any score.
 
-**Scenarios.** Each choice shows how many past months match it together with your other choices. A panel flags
+**Scenarios.** Matching months are grouped into separate episodes (back-to-back months = one episode), and each
+episode counts once in the averages. Each choice shows how many past episodes match it together with your other
+choices. The six factors are the 10-year yield, the Fed rate, inflation, oil, growth and
+geopolitical conflict. Policy uncertainty was tested and dropped from Scenarios (it stays on the Dashboard): its
+spikes are short, rare and mostly coincide with recessions, so it added little independent evidence. A panel flags
 combinations that rarely happen together (for example, oil falling while inflation rises). The single-factor table
 shows each sector's average 12-month return vs SPY after each move since 1999, with the number of months and
 separate years behind it.
