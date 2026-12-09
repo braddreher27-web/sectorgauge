@@ -647,6 +647,9 @@ def stock_table(df, key, anchor=None):
 
 def list_editor(df, key):
     """Table with an 'Add to list' dropdown per stock (Interested / Not interested / Short watch)."""
+    if df is None or len(df) == 0:
+        st.caption('No stocks match.')
+        return
     key = f"{key}_{ss.get('ed_n', 0)}"
     view = pd.DataFrame({
         'Open': [False] * len(df),
@@ -1026,8 +1029,13 @@ def page_screener():
     c[2].button('Reset all filters', on_click=_reset_screener)
     st.markdown('**One-click presets**')
     pc = st.columns(len(PRESETS))
+    active = [n for n, (vals, _) in PRESETS.items() if all(ss.get(k) == v for k, v in vals.items())]
     for col, (name, (_, desc)) in zip(pc, PRESETS.items()):
-        col.button(name, key=f'preset_{name}', on_click=_apply_preset, args=(name,), help=desc)
+        col.button(name, key=f'preset_{name}', on_click=_apply_preset, args=(name,), help=desc,
+                   type='primary' if name in active else 'secondary', width='stretch')
+    if active:
+        st.caption(f'Preset on: **{active[0]}** ({PRESETS[active[0]][1]}) Change any filter below to adjust it, '
+                   'or press Reset all filters.')
     unavailable = []
     tabs = st.tabs(list(FILTERS) + ['Signals, moat and themes', 'Plan filters'])
     for tab, (group, items) in zip(tabs, FILTERS.items()):
@@ -1069,12 +1077,18 @@ def page_screener():
     st.caption(f'{len(stocks)} tickers = 500 companies; Alphabet, Fox and News Corp each have two share classes.')
     sig = abs(hash((tuple(res.index), repr(sorted(f['ranges'].items())), repr(sorted((k, str(v)) for k, v in f.items()
                                                                                      if k != 'ranges'))))) % 10**8
-    for grp, note in [('Beaten down', 'RSI below 40 and at least 15% under the 52-week high'),
-                      ('In between', 'neither beaten down nor overextended'),
-                      ('Overextended', 'RSI above 60 and within 5% of the 52-week high')]:
-        g = res[res['screener_group'] == grp]
-        with st.expander(f'{grp} — {len(g)} stocks ({note})', expanded=(grp == 'Beaten down')):
-            list_editor(g, key=f'ed_{grp}_{sig}')
+    notes = {'All results': 'every stock that passes your filters',
+             'Beaten down': 'RSI below 40 and at least 15% under the 52-week high',
+             'In between': 'neither beaten down nor overextended',
+             'Overextended': 'RSI above 60 and within 5% of the 52-week high'}
+    counts = {g: (len(res) if g == 'All results' else int((res['screener_group'] == g).sum())) for g in notes}
+    grp = 'All results'
+    if st.toggle('Split results by beaten down / in between / overextended', key='flt_split'):
+        grp = st.radio('Show', list(notes)[1:], horizontal=True, key='flt_view',
+                       format_func=lambda g: f'{g} ({counts[g]})')
+        st.caption(notes[grp])
+    g = res if grp == 'All results' else res[res['screener_group'] == grp]
+    list_editor(g, key=f'ed_{grp}_{sig}')
     st.selectbox('Open a stock from these results', [f'{t} — {n}' for t, n in zip(res.index, res['name'])],
                  index=None, key='screen_open',
                  on_change=lambda: ss.get('screen_open') and open_stock(ss.screen_open.split(' — ')[0]))
