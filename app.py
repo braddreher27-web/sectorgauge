@@ -209,6 +209,13 @@ def composite(df, weights):
     return (parts.fillna(0).mul(w, axis=1).sum(axis=1) / have).where(have >= w.sum() / 2).round(0)
 
 
+def txt(x, na='N/A'):
+    """Text for display; missing values (NaN, None, 'nan', empty) show as N/A instead of 'nan'."""
+    if x is None or (isinstance(x, float) and pd.isna(x)) or str(x).strip().lower() in ('', 'nan', 'none', '—'):
+        return na
+    return str(x)
+
+
 def fmt(x, pattern='{:.1f}', na='—'):
     try:
         return na if x is None or pd.isna(x) else pattern.format(x)
@@ -232,6 +239,7 @@ for c in ['tier', 'safety_label', 'screener_group']:
     if c in stocks:
         stocks[c] = stocks[c].astype(str).replace({'nan': '—', 'None': '—'})
 sector_val = load('sector_valuation_latest')
+sector_val['tier'] = sector_val['tier'].astype(object).map(txt)
 sector_pe_hist = load('sector_pe_history')
 sp500_pe = load('sp500_pe_history')
 pe_hist = load('pe_history_monthly')
@@ -620,17 +628,21 @@ def stock_table(df, key, anchor=None):
     head = st.columns(STOCK_ROW_COLS)
     for col, h in zip(head, ['Ticker', 'Name', 'Index %', 'P/E tier', 'RSI', 'Safety', 'Composite', 'Themes']):
         col.caption(f'**{h}**')
+    st.markdown("<hr style='margin:0.1rem 0; border:none; border-top:2px solid rgba(160,160,160,0.6)'>",
+                unsafe_allow_html=True)
     for t, r in df.iterrows():
         c = st.columns(STOCK_ROW_COLS, vertical_alignment='center')
         c[0].button(t, key=f"{key}_{t}_{ss.get('ed_n', 0)}", type='tertiary', on_click=open_stock,
                     args=(t, anchor_id(anchor) if anchor else None), help=f'Open {t} technicals')
         c[1].write(r['name'])
         c[2].write(fmt(r.get('index_weight_pct'), '{:.2f}'))
-        c[3].write(r['tier'])
+        c[3].write(txt(r['tier']))
         c[4].write(fmt(r['rsi_daily'], '{:.0f}'))
-        c[5].write(r['safety_label'] or '—')
+        c[5].write(txt(r['safety_label']))
         c[6].write(fmt(r['composite_score'], '{:.0f}'))
         c[7].caption(r.get('themes') or '')
+        st.markdown("<hr style='margin:0.1rem 0; border:none; border-top:1px solid rgba(160,160,160,0.35)'>",
+                    unsafe_allow_html=True)
 
 
 def list_editor(df, key):
@@ -644,7 +656,7 @@ def list_editor(df, key):
         'Market value $B': df['market_cap_b'].round(0).values, 'P/E': df['pe'].round(1).values,
         'Div yield %': df.get('div_yield_pct', pd.Series(np.nan, index=df.index)).values,
         '3-mo return %': df['ret_3m'].round(1).values,
-        'P/E tier': df['tier'].values, 'RSI': df['rsi_daily'].round(0).values, 'Tags': df['tags'].values,
+        'P/E tier': df['tier'].map(txt).values, 'RSI': df['rsi_daily'].round(0).values, 'Tags': df['tags'].values,
     })
     edited = st.data_editor(view, key=key, hide_index=True, width='stretch',
                             disabled=[c for c in view.columns if c not in ('Add to list', 'Open')],
@@ -808,8 +820,8 @@ def page_dashboard():
                       f"{fmt(r['mom_12_1'], '{:+.1f}')}% vs SPY (12-1 mo)")
             st.caption(f"Value {fmt(r['part_Valuation'], '{:.0f}')} · Momentum {fmt(r['part_Momentum'], '{:.0f}')} · "
                        f"Breadth {fmt(r['breadth_pct'], '{:.0f}')}% · Quality {fmt(r['part_Quality'], '{:.0f}')}")
-            st.caption(f"P/E {fmt(r['median_pe'])} ({r['tier']}) · RSI {fmt(r['rsi_daily'], '{:.0f}')}")
-            st.caption(r['tags'] or 'No signal tags')
+            st.caption(f"P/E {fmt(r['median_pe'])} ({txt(r['tier'])}) · RSI {fmt(r['rsi_daily'], '{:.0f}')}")
+            st.caption(r['tags'] or 'No active signals')
             st.button('Open', key=f'tile_{sec}', on_click=lambda s=sec: ss.update(sector=s, page='Sectors'))
 
 
@@ -819,7 +831,7 @@ def page_sectors():
     etf_t = SECTOR_ETFS[sec]
     sv, tr = sector_val.loc[sec], sector_tech.loc[sec]
     c = st.columns(5)
-    c[0].metric(f'{etf_t} median P/E', fmt(sv['median_pe']), sv['tier'], delta_color='off')
+    c[0].metric(f'{etf_t} median P/E', fmt(sv['median_pe']), txt(sv['tier']), delta_color='off')
     c[1].metric('10-year range', f"{fmt(sv['pe_10y_low'])} - {fmt(sv['pe_10y_high'])}")
     c[2].metric('Percentile vs 10 years', fmt(sv['pe_pct'], '{:.0f}'))
     c[3].metric('6-month return vs SPY', f"{fmt(tr.get('rel_return_6m'), '{:+.1f}')}%")
@@ -1072,8 +1084,11 @@ FACTORS = {'yield_10y': ('10-year Treasury yield', ['any', 'lower', 'same', 'hig
            'fed': ('Fed interest rate', ['any', 'cutting', 'holding', 'raising']),
            'inflation': ('Inflation', ['any', 'lower', 'same', 'higher']),
            'oil': ('Oil price', ['any', 'lower', 'same', 'higher']),
-           'growth': ('Economic growth', ['any', 'slowing', 'same', 'faster']),
+           'growth': ('Economy (jobs and growth)', ['any', 'faster', 'same', 'slowing']),
            'geopolitical': ('Geopolitical conflict', ['any', 'lower', 'same', 'higher'])}
+CHOICE_LABEL = {'any': 'Any', 'lower': 'Lower', 'same': 'About the same', 'higher': 'Higher',
+                'cutting': 'Cutting', 'holding': 'Holding steady', 'raising': 'Raising',
+                'slowing': 'Slowing', 'faster': 'Speeding up'}
 DIRECTION = {'higher': 1, 'lower': -1, 'same': 0, 'any': 0, 'slowing': 1, 'faster': -1,
              'raising': 1, 'cutting': -1, 'holding': 0}
 
@@ -1091,8 +1106,10 @@ FACTOR_HELP = {
     'geopolitical': 'The Caldara-Iacoviello Geopolitical Risk Index, which counts newspaper articles about wars, '
                     'terrorism and military tension. "Higher" means its average over the next 12 months was at least '
                     '15% above the previous 12 months; "lower" means at least 15% below.',
-    'growth': 'Measured by the unemployment rate (FRED). "Slowing" means unemployment rose by half a percent or more '
-              'over the next 12 months (for example, from 4.0% to 4.5%); "faster" means it fell by that much.',
+    'growth': 'Is the economy speeding up or slowing down? Measured by the unemployment rate (FRED), the most reliable '
+              'monthly sign of growth. "Slowing" means unemployment rose by half a percent or more over the next 12 '
+              'months (for example, from 4.0% to 4.5%), which usually means a slowdown or recession; "speeding up" '
+              'means it fell by that much as companies hired.',
     'policy_uncertainty': 'The Economic Policy Uncertainty Index (Baker, Bloom and Davis) measures how often major '
                           'newspapers write about uncertainty over taxes, regulation, trade, government spending and '
                           'the Fed. It spiked around the 2008 financial crisis, the 2011 debt-ceiling fight, the 2016 '
@@ -1113,6 +1130,25 @@ def episodes(months):
 
 def episode_label(e):
     return f'{e[0]:%b %Y}' if len(e) == 1 else f'{e[0]:%b %Y} – {e[-1]:%b %Y}'
+
+
+def closest_outlook(outlook):
+    """If no past period matches every choice, relax the fewest choices (back to 'any') that gives the most
+    past periods. Returns (outlook used, list of relaxed factors)."""
+    active = [k for k, v in outlook.items() if v != 'any']
+    if episodes(match_months(outlook)) or not active:
+        return outlook, []
+    from itertools import combinations
+    for n_drop in range(1, len(active)):
+        best = None
+        for drop in combinations(active, n_drop):
+            trial = {k: ('any' if k in drop else v) for k, v in outlook.items()}
+            n_eps = len(episodes(match_months(trial)))
+            if n_eps and (best is None or n_eps > best[0]):
+                best = (n_eps, trial, list(drop))
+        if best:
+            return best[1], best[2]
+    return outlook, []
 
 
 def run_scenario(outlook, min_eps=3):
@@ -1151,7 +1187,7 @@ def single_factor_history():
             if v in ('any', 'same', 'holding'):
                 continue
             eps = episodes(match_months({k: v}))
-            name = f'{FACTOR_SHORT[k]} {v}'
+            name = f'{FACTOR_SHORT[k]} {CHOICE_LABEL.get(v, v).lower()}'
             cols[name] = (pd.DataFrame({i: fwd_rel.loc[e].mean() for i, e in enumerate(eps)}).T.mean()
                           if eps else pd.Series(np.nan, index=fwd_rel.columns))
             counts[name] = len(eps)
@@ -1179,7 +1215,7 @@ def outlook_selectors(store, prefix):
     for i, (k, (label, opts)) in enumerate(FACTORS.items()):
         cur = saved[k] if saved[k] in opts else 'any'
         cols[i % 3].selectbox(label, opts, index=opts.index(cur), key=f'{prefix}_{k}', on_change=_save,
-                              args=(k,), help=FACTOR_HELP[k])
+                              args=(k,), help=FACTOR_HELP[k], format_func=lambda v: CHOICE_LABEL.get(v, v))
     st.button('Reset all to "any"', key=f'{prefix}_reset', on_click=_reset)
     return {k: saved[k] for k in FACTORS}
 
@@ -1192,7 +1228,13 @@ def page_scenarios():
                'compared with SPY. Hover the ? next to a factor to see exactly how it is measured.')
     outlook = outlook_selectors('scenario', 'scn')
     chosen = any(v != 'any' for v in outlook.values())
-    table, n, eps, warn = run_scenario(outlook) if chosen else (pd.DataFrame(), 0, [], '')
+    used, relaxed = closest_outlook(outlook) if chosen else (outlook, [])
+    if relaxed:
+        st.info('No past period matched all of your choices, so this shows the **closest match**: it ignores '
+                + ' and '.join(f"**{FACTORS[k][0].lower()} ({CHOICE_LABEL.get(outlook[k], outlook[k]).lower()})**"
+                               for k in relaxed)
+                + ', which almost never happened together with your other choices.')
+    table, n, eps, warn = run_scenario(used) if chosen else (pd.DataFrame(), 0, [], '')
     if chosen and n:
         st.caption(f'Based on {n} separate past period{"s" if n != 1 else ""} when this happened.')
 
@@ -1632,7 +1674,16 @@ def page_alternatives():
                'Worst drop, 5 yrs %': ((lambda q: (q / q.cummax() - 1).min())(spy[spy.index >= spy.index.max() - pd.DateOffset(years=5)])) * 100,
                'Correlation with SPY': 1.0, 'RSI (14, daily)': rsi(spy).iloc[-1]}
     table = pd.DataFrame(rows + [spy_row]).set_index('Ticker')
-    st.dataframe(table.round(2), width='stretch')
+    alt_list = list(table.index)
+
+    def _pick_alt():
+        rows_ = ss['alt_table']['selection']['rows']
+        if rows_ and alt_list[rows_[0]] in ALTS:
+            ss.alt_pick = alt_list[rows_[0]]
+            ss.scroll_to = anchor_id('look closer')
+    st.dataframe(table.round(2).reset_index(), key='alt_table', hide_index=True, width='stretch',
+                 selection_mode='single-row', on_select=_pick_alt)
+    st.caption('Click a row to see that investment\'s daily chart and details below.')
     st.caption('Correlation with SPY uses 5 years of monthly returns: near 0 or negative means it has tended to move '
                'independently of stocks, which is what diversifies a portfolio. Bitcoin trades 7 days a week, so its '
                'volatility is annualized over 365 days.')
@@ -1642,6 +1693,7 @@ def page_alternatives():
         st.info(f'The 10-year Treasury itself currently yields {y10.iloc[-1]:.2f}% a year if held to maturity '
                 f'(FRED, {y10.index.max():%b %d, %Y}). IEF is the closest fund to owning it.')
 
+    page_anchor('look closer')
     st.subheader('Look closer')
     pick = st.selectbox('Investment', list(ALTS), format_func=lambda t: f'{t} — {ALTS[t][0]}', key='alt_pick')
     name, kind, what = ALTS[pick]
@@ -1676,7 +1728,11 @@ def page_alternatives():
                'later (for example, Bitcoin in 2014) cover fewer episodes.')
     outlook = outlook_selectors('alt_outlook', 'altn')
     if any(v != 'any' for v in outlook.values()):
-        months = match_months(outlook)
+        used, relaxed = closest_outlook(outlook)
+        if relaxed:
+            st.info('No past period matched all of your choices; showing the closest match, which ignores '
+                    + ' and '.join(FACTORS[k][0].lower() for k in relaxed) + '.')
+        months = match_months(used)
         t_ = alt_scenario(months)
         st.caption(f'Based on {len(episodes(months))} separate past periods when this happened.')
         if t_ is None or not len(t_):
@@ -1692,7 +1748,7 @@ def page_alternatives():
                 continue
             mm = match_months({k: v})
             eps_ = episodes(mm)
-            hist[f'{FACTOR_SHORT[k]} {v} ({len(eps_)} periods)'] = {
+            hist[f'{FACTOR_SHORT[k]} {CHOICE_LABEL.get(v, v).lower()} ({len(eps_)} periods)'] = {
                 ALTS[t][0]: pd.Series([(((mth[t].shift(-12) / mth[t] - 1) - spy_f) * 100).reindex(e).mean()
                                        for e in eps_]).mean() for t in ALTS if t in mth}
     hist = pd.DataFrame(hist).round(1)
@@ -1702,6 +1758,7 @@ def page_alternatives():
     fig.update_layout(margin=dict(l=10, r=10, t=10, b=10), coloraxis_showscale=False)
     fig.update_xaxes(tickangle=-35)
     st.plotly_chart(fig, width='stretch')
+    scroll_back()
 
 
 def page_stock():
@@ -1720,8 +1777,8 @@ def page_stock():
     c = st.columns(4)
     c[0].metric('Composite score', fmt(r['composite_score'], '{:.0f}'))
     c[1].metric('Safety score', fmt(r['safety_score'], '{:.0f}'), r['safety_label'], delta_color='off')
-    c[2].metric('Valuation tier', r['tier'])
-    c[3].metric('Signals', r['tags'] or 'None')
+    c[2].metric('Valuation tier', txt(r['tier']))
+    c[3].metric('Signals', r['tags'] or 'No active signals')
     b = st.columns(3)
     for i, name in enumerate(LISTS):
         b[i].button(f'Add to {name}', key=f'add_{name}', on_click=lambda n=name: ss.choice.update({t: n}),
